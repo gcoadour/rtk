@@ -3,7 +3,7 @@
 //! Uses `writeln!(stdout, ...)` instead of `println!` — accidental stdout/stderr
 //! corrupts the JSON protocol (Claude Code bug #4669 silently disables the hook).
 
-use super::constants::PRE_TOOL_USE_KEY;
+use super::constants::{BOB_SESSION_START_KEY, PRE_TOOL_USE_KEY};
 use super::permissions::{self, PermissionVerdict};
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
@@ -498,6 +498,54 @@ fn vibe_rewrite_json(rewritten: &str) -> String {
         "system_message": format!("rtk: rewrote to `{}`", rewritten),
     })
     .to_string()
+}
+
+// ── Bob hook ──────────────────────────────────────────────────
+
+/// RTK conventions injected into the Bob Shell model context at session start.
+pub(crate) const BOB_RULES: &str = include_str!("../../hooks/bob/rules.md");
+
+/// Run the IBM Bob Shell `SessionStart` hook.
+///
+/// Bob hook contract (https://bob.ibm.com/docs/shell/configuration/lifecycle-hooks):
+/// - stdin: JSON with `event` and `session_id`.
+/// - `SessionStart` stdout is injected into the model context; exit code 2 is
+///   not supported for this event, and any non-zero exit is logged and ignored.
+///
+/// Bob cannot rewrite tool input (`PreToolUse` ignores stdout and its only lever
+/// is a hard block via exit 2), so this hook emits guidance rather than
+/// rewriting commands — see `hooks/bob/README.md`.
+pub fn run_bob() -> Result<()> {
+    let input = read_stdin_limited()?;
+    if let Some(output) = run_bob_inner(&input) {
+        let _ = write!(io::stdout(), "{output}");
+    }
+    Ok(())
+}
+
+/// Returns the context block to emit, or `None` for any input that is not a
+/// well-formed `SessionStart` payload.
+fn run_bob_inner(input: &str) -> Option<&'static str> {
+    let input = strip_leading_bom(input).trim();
+    if input.is_empty() {
+        return None;
+    }
+
+    let json: Value = match serde_json::from_str(input) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "[rtk hook] Failed to parse JSON input: {e}");
+            return None;
+        }
+    };
+
+    // Wired to another lifecycle event: stay silent rather than inject the
+    // block where Bob would discard it (or repeat it on every turn).
+    if json.get("event").and_then(|v| v.as_str()) != Some(BOB_SESSION_START_KEY) {
+        return None;
+    }
+
+    Some(BOB_RULES)
 }
 
 fn print_allow() {
@@ -2179,5 +2227,61 @@ mod tests {
     fn test_vibe_substitution_defers() {
         let input = vibe_input("bash", "echo $(rm -rf /)");
         assert!(run_vibe_inner(&input).is_none());
+    }
+
+    // ── Bob hook ──────────────────────────────────────────────
+
+    fn bob_input(event: &str) -> String {
+        json!({ "event": event, "session_id": "ses_01abc123" }).to_string()
+    }
+
+    #[test]
+    fn test_bob_session_start_emits_rules() {
+        let out = run_bob_inner(&bob_input("SessionStart")).expect("SessionStart must inject");
+        assert_eq!(out, BOB_RULES);
+        assert!(out.contains("rtk cargo test"));
+    }
+
+    #[test]
+    fn test_bob_other_events_stay_silent() {
+        // Bob discards stdout for these, and UserPromptSubmit would re-inject
+        // the block on every turn — emitting nothing is the correct behavior.
+        for event in ["PreToolUse", "PostToolUse", "UserPromptSubmit", "Stop"] {
+            assert!(
+                run_bob_inner(&bob_input(event)).is_none(),
+                "{event} must not inject the RTK block"
+            );
+        }
+    }
+
+    #[test]
+    fn test_bob_missing_event_field_is_silent() {
+        assert!(run_bob_inner(r#"{"session_id":"ses_01abc123"}"#).is_none());
+        assert!(run_bob_inner(r#"{"event":42}"#).is_none());
+    }
+
+    #[test]
+    fn test_bob_malformed_json_returns_none() {
+        assert!(run_bob_inner("not json at all").is_none());
+        assert!(run_bob_inner("{ unterminated").is_none());
+    }
+
+    #[test]
+    fn test_bob_empty_stdin_returns_none() {
+        assert!(run_bob_inner("").is_none());
+        assert!(run_bob_inner("   \n  ").is_none());
+    }
+
+    #[test]
+    fn test_bob_strips_bom_and_whitespace() {
+        let input = format!("\u{feff}  {}  \n", bob_input("SessionStart"));
+        assert_eq!(run_bob_inner(&input), Some(BOB_RULES));
+    }
+
+    #[test]
+    fn test_bob_rules_end_with_newline() {
+        // run_bob uses write!, not writeln!, so the block must carry its own
+        // trailing newline to avoid gluing onto Bob's next context line.
+        assert!(BOB_RULES.ends_with('\n'));
     }
 }
