@@ -77,7 +77,7 @@ The user runs `rtk init` to set up hooks for their LLM agent. This:
 3. Patches the agent's settings file (e.g., `settings.json`) to register the hook
 4. Writes RTK awareness instructions (e.g., `RTK.md`) for prompt-level guidance
 
-RTK supports 7 agents, each with its own installation mode. The hook scripts are embedded in the binary and written at install time.
+RTK supports 17 agents, each with its own installation mode. Rules files and plugin sources are embedded in the binary and written at install time; the newer integrations (Claude, Cursor, Droid, Vibe, Bob) deploy no file at all and register `rtk hook <agent>` directly. Agents that expose no way to rewrite tool input — Bob Shell among them — get prompt-level guidance instead.
 
 > **Details**: [`src/hooks/README.md`](../src/hooks/README.md) covers all installation modes, configuration files, and the uninstall flow.
 
@@ -320,6 +320,8 @@ Start here, then drill down into each README for file-level details.
 | [`windsurf/`](../hooks/windsurf/README.md) | Windsurf / Cascade | Rules file (workspace-scoped) |
 | [`codex/`](../hooks/codex/README.md) | OpenAI Codex CLI | Awareness document, AGENTS.md integration |
 | [`opencode/`](../hooks/opencode/README.md) | OpenCode | TypeScript plugin, zx library, in-place mutation |
+| [`vibe/`](../hooks/vibe/README.md) | Mistral Vibe | Rust binary hook, `pre_tool` entry in `hooks.toml` |
+| [`bob/`](../hooks/bob/README.md) | IBM Bob Shell | Rust binary hook, `SessionStart` context injection, why transparent rewrite is unavailable |
 
 ---
 

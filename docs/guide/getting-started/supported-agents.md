@@ -1,6 +1,6 @@
 ---
 title: Supported Agents
-description: How to integrate RTK with Claude Code, Cursor, Copilot, Cline, Windsurf, Codex, OpenCode, Hermes, Kilo Code, Antigravity, Factory Droid, and Mistral Vibe
+description: How to integrate RTK with Claude Code, Cursor, Copilot, Cline, Windsurf, Codex, OpenCode, Hermes, Kilo Code, Antigravity, Factory Droid, Mistral Vibe, and IBM Bob Shell
 sidebar:
   order: 3
 ---
@@ -38,6 +38,7 @@ Agent runs "cargo test"
 | Pi | TypeScript extension (`tool_call` event) | Yes |
 | Hermes | Python plugin (`terminal` command mutation) | Yes |
 | Factory Droid | Shell hook (`PreToolUse`, matcher `Execute`) | Yes |
+| IBM Bob Shell | `SessionStart` hook (context injection) | No — Bob cannot rewrite tool input |
 | Cline / Roo Code | Rules file (prompt-level) | N/A |
 | Windsurf | Rules file (prompt-level) | N/A |
 | Codex CLI | AGENTS.md instructions | N/A |
@@ -160,6 +161,46 @@ rtk init --uninstall --agent droid
 
 Removes only RTK's hook entry; other hooks and settings are untouched.
 
+### IBM Bob Shell
+
+```bash
+rtk init -g --agent bob    # user-scoped (~/.bob/settings/settings.json)
+rtk init --agent bob       # project-scoped (.bob/settings.json, commit to share)
+```
+
+Installs a `SessionStart` hook running `rtk hook bob`, following the contract at
+[bob.ibm.com/docs/shell/configuration/lifecycle-hooks](https://bob.ibm.com/docs/shell/configuration/lifecycle-hooks).
+Note the two scopes nest differently: the global settings file lives at
+`~/.bob/settings/settings.json`, the workspace one at `.bob/settings.json`.
+
+**This is a guidance integration, not a transparent rewrite.** Bob Shell lists "input rewriting"
+under its current limitations: hooks cannot modify the prompt or the tool input before it reaches
+the model. `PreToolUse` ignores stdout entirely — its only lever is exit code `2`, a hard block.
+
+`SessionStart` is the one event whose stdout Bob injects into the model context, so that is what
+RTK uses: at session start the hook emits the RTK conventions, telling Bob to prefer `rtk <cmd>`.
+Compliance depends on the model following the instruction, exactly like the rules-file agents.
+
+RTK deliberately does **not** install a blocking `PreToolUse` hook. The suggested replacement
+command could only travel over stderr, which Bob writes to its own logs without surfacing it to
+the model, so blocking would strand the agent with no actionable reason — and RTK hooks never
+block a command.
+
+Bob only loads a workspace `.bob/settings.json` in a [trusted folder](https://bob.ibm.com/docs/shell/security/trusted-folders);
+in an untrusted folder it is ignored silently and the project-scoped hook never runs. The global
+file is unaffected by folder trust, so `rtk init -g --agent bob` is the installation whose
+execution is unconditional. `rtk init --agent bob` prints this caveat after installing.
+
+Uninstall:
+
+```bash
+rtk init --uninstall -g --agent bob
+rtk init --uninstall --agent bob
+```
+
+Removes only RTK's hook entry. Other `SessionStart` hooks, other events, and unrelated settings
+keys are preserved; `settings.json` is deleted only when the RTK entry was its sole content.
+
 ### Cline / Roo Code
 
 ```bash
@@ -226,9 +267,11 @@ Strips only RTK's `[[hooks]]` block and the `~/.vibe/prompts/rtk.md` file. Any o
 |------|-----------|------------------|
 | **Full hook** | Shell script or Rust binary, intercepts via agent API | Transparent — agent never sees the raw command |
 | **Plugin** | TypeScript, JavaScript, or Python in agent's plugin system | Transparent, in-place mutation when the agent allows it |
-| **Rules file** | Prompt-level instructions | Guidance only — agent is told to prefer `rtk <cmd>` |
+| **Rules file** | Prompt-level instructions, from a file or injected by a hook | Guidance only — agent is told to prefer `rtk <cmd>` |
 
-Rules file integrations (Cline, Windsurf, Codex, Kilo Code, Antigravity) rely on the model following instructions. Full hook integrations (Claude Code, Cursor, Gemini) are guaranteed — the command is rewritten before the agent sees it. Plugin integrations (OpenCode, Pi) use in-place mutation via the agent's TypeScript extension API.
+Rules file integrations (Cline, Windsurf, Codex, Kilo Code, Antigravity, Bob Shell) rely on the model following instructions. Full hook integrations (Claude Code, Cursor, Gemini) are guaranteed — the command is rewritten before the agent sees it. Plugin integrations (OpenCode, Pi) use in-place mutation via the agent's TypeScript extension API.
+
+Bob Shell sits in the rules-file tier even though it is installed as a hook: the hook is only the delivery mechanism for the instructions, because Bob exposes no way to rewrite tool input.
 
 ## Windows support
 
