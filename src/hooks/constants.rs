@@ -16,6 +16,8 @@ pub const CURSOR_HOOK_COMMAND: &str = "rtk hook cursor";
 pub const DROID_HOOK_COMMAND: &str = "rtk hook droid";
 /// Native Rust hook command for Mistral Vibe.
 pub const VIBE_HOOK_COMMAND: &str = "rtk hook vibe";
+/// Native Rust hook command for IBM Bob Shell.
+pub const BOB_HOOK_COMMAND: &str = "rtk hook bob";
 
 pub const CONFIG_DIR: &str = ".config";
 pub const OPENCODE_SUBDIR: &str = "opencode";
@@ -67,3 +69,16 @@ pub const VIBE_PROMPTS_SUBDIR: &str = "prompts";
 pub const VIBE_PROMPT_FILE: &str = "rtk.md";
 pub const VIBE_HOOK_NAME: &str = "rtk-rewrite";
 pub const VIBE_BASH_MATCH: &str = "bash";
+
+/// IBM Bob Shell config directory. Used verbatim for the workspace scope
+/// (`.bob/settings.json`) and joined onto the home directory for the global one.
+pub const BOB_DIR: &str = ".bob";
+/// Bob settings file, holding the `hooks` key at its root.
+pub const BOB_SETTINGS_FILE: &str = "settings.json";
+/// The global Bob settings file lives one level deeper than the workspace one:
+/// `~/.bob/settings/settings.json` vs `.bob/settings.json`.
+pub const BOB_GLOBAL_SETTINGS_SUBDIR: &str = "settings";
+/// Bob lifecycle event RTK hooks into. It is the only event whose stdout is
+/// injected into the model context; `PreToolUse` ignores stdout entirely and
+/// Bob cannot rewrite tool input, so transparent rewrite is not available.
+pub const BOB_SESSION_START_KEY: &str = "SessionStart";

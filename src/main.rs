@@ -57,6 +57,8 @@ pub enum AgentTarget {
     Droid,
     /// Mistral Vibe CLI
     Vibe,
+    /// IBM Bob Shell
+    Bob,
 }
 
 #[derive(Parser)]
@@ -870,6 +872,8 @@ enum HookCommands {
     Droid,
     /// Process Mistral Vibe CLI pre_tool hook (reads JSON from stdin)
     Vibe,
+    /// Emit RTK conventions for the IBM Bob Shell SessionStart hook (reads JSON from stdin)
+    Bob,
     /// Check how a command would be rewritten by the hook engine (dry-run)
     Check {
         /// Target agent
@@ -1572,6 +1576,8 @@ where
         hooks::init::uninstall_droid(global, ctx)
     } else if agent == Some(AgentTarget::Vibe) {
         hooks::init::uninstall_vibe(ctx)
+    } else if agent == Some(AgentTarget::Bob) {
+        hooks::init::uninstall_bob(global, ctx)
     } else {
         let cursor = agent == Some(AgentTarget::Cursor);
         let pi = agent == Some(AgentTarget::Pi);
@@ -2083,6 +2089,8 @@ fn run_cli() -> Result<i32> {
                     hooks::init::PatchMode::Ask
                 };
                 hooks::init::run_vibe_mode(global, hook_only, patch_mode, ctx)?;
+            } else if agent == Some(AgentTarget::Bob) {
+                hooks::init::run_bob_mode(global, ctx)?;
             } else {
                 let install_opencode = opencode;
                 let install_claude = !opencode;
@@ -2455,6 +2463,10 @@ fn run_cli() -> Result<i32> {
             }
             HookCommands::Vibe => {
                 hooks::hook_cmd::run_vibe()?;
+                0
+            }
+            HookCommands::Bob => {
+                hooks::hook_cmd::run_bob()?;
                 0
             }
             HookCommands::Check { agent: _, command } => {
@@ -3635,6 +3647,52 @@ mod tests {
                 assert!(global);
             }
             _ => panic!("Expected Init command"),
+        }
+    }
+
+    #[test]
+    fn test_init_agent_bob_parses() {
+        let cli = Cli::try_parse_from(["rtk", "init", "--agent", "bob"]).unwrap();
+        match cli.command {
+            Commands::Init { agent, global, .. } => {
+                assert_eq!(
+                    agent,
+                    Some(AgentTarget::Bob),
+                    "--agent bob must set Bob variant"
+                );
+                assert!(!global, "project scope is the default");
+            }
+            _ => panic!("Expected Init command"),
+        }
+    }
+
+    #[test]
+    fn test_init_uninstall_agent_bob_parses() {
+        let cli = Cli::try_parse_from(["rtk", "init", "--uninstall", "--agent", "bob", "--global"])
+            .unwrap();
+        match cli.command {
+            Commands::Init {
+                uninstall,
+                agent,
+                global,
+                ..
+            } => {
+                assert!(uninstall);
+                assert_eq!(agent, Some(AgentTarget::Bob));
+                assert!(global);
+            }
+            _ => panic!("Expected Init command"),
+        }
+    }
+
+    #[test]
+    fn test_hook_bob_parses() {
+        let cli = Cli::try_parse_from(["rtk", "hook", "bob"]).unwrap();
+        match cli.command {
+            Commands::Hook { command } => {
+                assert!(matches!(command, HookCommands::Bob));
+            }
+            _ => panic!("Expected Hook command"),
         }
     }
 }

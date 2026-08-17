@@ -13,7 +13,8 @@ use crate::hooks::constants::{
 };
 
 use super::constants::{
-    BEFORE_TOOL_KEY, CLAUDE_DIR, CLAUDE_HOOK_COMMAND, CODEX_DIR, CURSOR_HOOK_COMMAND, DROID_DIR,
+    BEFORE_TOOL_KEY, BOB_DIR, BOB_GLOBAL_SETTINGS_SUBDIR, BOB_HOOK_COMMAND, BOB_SESSION_START_KEY,
+    BOB_SETTINGS_FILE, CLAUDE_DIR, CLAUDE_HOOK_COMMAND, CODEX_DIR, CURSOR_HOOK_COMMAND, DROID_DIR,
     DROID_EXECUTE_MATCHER, DROID_HOME_ENV, DROID_HOOKS_FILE, DROID_HOOKS_SUBDIR,
     DROID_HOOK_COMMAND, DROID_SETTINGS_FILE, GEMINI_HOOK_FILE, HERMES_DIR, HERMES_PLUGINS_SUBDIR,
     HERMES_PLUGIN_INIT_FILE, HERMES_PLUGIN_MANIFEST_FILE, HERMES_PLUGIN_NAME, HOOKS_JSON,
@@ -2950,9 +2951,9 @@ fn droid_hook_file_candidates(droid_dir: &Path) -> [DroidHookFile; 3] {
     ]
 }
 
-/// Read a Droid config file as JSON. `Ok(None)` when the file doesn't exist;
-/// an empty file parses as `{}`.
-fn read_droid_json(path: &Path) -> Result<Option<serde_json::Value>> {
+/// Read an agent config file as JSON. `Ok(None)` when the file doesn't exist;
+/// an empty file parses as `{}`. Shared by the Droid and Bob installers.
+fn read_agent_json(path: &Path) -> Result<Option<serde_json::Value>> {
     if !path.exists() {
         return Ok(None);
     }
@@ -3008,7 +3009,7 @@ fn resolve_droid_install_target(droid_dir: &Path) -> Result<DroidHookFile> {
     };
 
     if let Some(path) = &live_hooks_json {
-        if let Some(json) = read_droid_json(path)? {
+        if let Some(json) = read_agent_json(path)? {
             if droid_has_pre_tool_use(&json, DroidLayout::Root) {
                 return Ok(DroidHookFile {
                     path: path.clone(),
@@ -3018,7 +3019,7 @@ fn resolve_droid_install_target(droid_dir: &Path) -> Result<DroidHookFile> {
         }
     }
 
-    if let Some(json) = read_droid_json(&settings)? {
+    if let Some(json) = read_agent_json(&settings)? {
         if droid_has_pre_tool_use(&json, DroidLayout::Nested) {
             return Ok(DroidHookFile {
                 path: settings,
@@ -3102,7 +3103,7 @@ fn run_droid_mode_at(droid_dir: &Path, global: bool, ctx: InitContext) -> Result
 fn patch_droid_hook_file(file: &DroidHookFile, ctx: InitContext) -> Result<bool> {
     let InitContext { verbose, dry_run } = ctx;
     let path = &file.path;
-    let mut root = read_droid_json(path)?.unwrap_or_else(|| serde_json::json!({}));
+    let mut root = read_agent_json(path)?.unwrap_or_else(|| serde_json::json!({}));
 
     if droid_hook_already_present(&root, file.layout) {
         if verbose > 0 {
@@ -3261,7 +3262,7 @@ fn remove_droid_hook_from_file(file: &DroidHookFile, ctx: InitContext) -> Result
     let InitContext { verbose, dry_run } = ctx;
     let path = &file.path;
 
-    let mut root = match read_droid_json(path)? {
+    let mut root = match read_agent_json(path)? {
         Some(v) => v,
         None => return Ok(false),
     };
@@ -3355,6 +3356,337 @@ fn remove_droid_hook_from_json(root: &mut serde_json::Value, layout: DroidLayout
     }
 
     modified
+}
+
+// ─── IBM Bob Shell support ───────────────────────────────────────────
+//
+// Bob hook contract: https://bob.ibm.com/docs/shell/configuration/lifecycle-hooks
+//
+// Bob cannot rewrite tool input, and `PreToolUse` ignores stdout entirely, so
+// RTK hooks `SessionStart` — the one event whose stdout Bob injects into the
+// model context — and ships guidance rather than transparent rewrites.
+
+/// Resolve the global Bob config directory (`~/.bob`).
+///
+/// Bob documents no environment override for its home directory, so this is
+/// `$HOME/.bob` unconditionally. The project scope uses `.bob` relative to the
+/// current directory instead and never reaches this function.
+fn resolve_bob_dir() -> Result<PathBuf> {
+    resolve_home_subdir(BOB_DIR)
+}
+
+/// Path of the settings file RTK patches for the given scope.
+///
+/// The two scopes nest differently: the global file lives at
+/// `~/.bob/settings/settings.json`, the workspace one at `.bob/settings.json`.
+fn bob_settings_path(bob_dir: &Path, global: bool) -> PathBuf {
+    if global {
+        bob_dir
+            .join(BOB_GLOBAL_SETTINGS_SUBDIR)
+            .join(BOB_SETTINGS_FILE)
+    } else {
+        bob_dir.join(BOB_SETTINGS_FILE)
+    }
+}
+
+pub fn run_bob_mode(global: bool, ctx: InitContext) -> Result<()> {
+    let bob_dir = if global {
+        resolve_bob_dir()?
+    } else {
+        std::env::current_dir()
+            .context("Failed to read current directory")?
+            .join(BOB_DIR)
+    };
+    run_bob_mode_at(&bob_dir, global, ctx)
+}
+
+fn run_bob_mode_at(bob_dir: &Path, global: bool, ctx: InitContext) -> Result<()> {
+    let InitContext { dry_run, .. } = ctx;
+
+    let path = bob_settings_path(bob_dir, global);
+
+    if !dry_run {
+        let dir = path.parent().unwrap_or(bob_dir);
+        fs::create_dir_all(dir)
+            .with_context(|| format!("Failed to create Bob config directory: {}", dir.display()))?;
+    }
+
+    let patched = patch_bob_settings(&path, ctx)?;
+
+    if dry_run {
+        print_dry_run_footer();
+        return Ok(());
+    }
+
+    let scope = if global { "global" } else { "project" };
+    println!("\nIBM Bob Shell hook registered ({scope}).\n");
+    println!("  Command:       {}", BOB_HOOK_COMMAND);
+    println!("  Settings file: {}", path.display());
+    if patched {
+        println!("  RTK SessionStart entry added");
+    } else {
+        println!("  RTK SessionStart entry already present");
+    }
+    if !global {
+        println!(
+            "\n  Note: Bob loads {} only in trusted folders. In an untrusted\n  \
+             folder it is ignored silently and this hook never runs. Use\n  \
+             `rtk init -g --agent bob` for an installation that always applies.",
+            BOB_SETTINGS_FILE
+        );
+    }
+    println!(
+        "\n  Bob cannot rewrite tool input, so RTK injects its conventions into the\n  \
+         session context instead of intercepting commands. Bob is instructed to\n  \
+         prefer `rtk <cmd>`; compliance depends on the model following it.\n"
+    );
+    println!("  Restart Bob Shell. Test with: git status\n");
+
+    Ok(())
+}
+
+/// Insert the RTK SessionStart entry into Bob's settings.json.
+/// Returns true if the file was modified.
+fn patch_bob_settings(path: &Path, ctx: InitContext) -> Result<bool> {
+    let InitContext { verbose, dry_run } = ctx;
+    let mut root = read_agent_json(path)?.unwrap_or_else(|| serde_json::json!({}));
+
+    if bob_hook_already_present(&root) {
+        if verbose > 0 {
+            eprintln!("{}: RTK hook already present", path.display());
+        }
+        return Ok(false);
+    }
+
+    insert_bob_hook_entry(&mut root)?;
+
+    let serialized =
+        serde_json::to_string_pretty(&root).context("Failed to serialize Bob settings file")?;
+
+    if dry_run {
+        println!(
+            "[dry-run] would patch Bob settings file: {}",
+            path.display()
+        );
+        if verbose > 0 {
+            println!("[dry-run] content:\n{}", serialized);
+        }
+        return Ok(true);
+    }
+
+    if path.exists() {
+        let backup_path = path.with_extension("json.bak");
+        fs::copy(path, &backup_path)
+            .with_context(|| format!("Failed to backup to {}", backup_path.display()))?;
+        if verbose > 0 {
+            eprintln!("Backup: {}", backup_path.display());
+        }
+    }
+
+    atomic_write(path, &serialized)?;
+    Ok(true)
+}
+
+/// Check whether the RTK SessionStart hook is already registered.
+fn bob_hook_already_present(root: &serde_json::Value) -> bool {
+    let session_start = match root
+        .get("hooks")
+        .and_then(|h| h.get(BOB_SESSION_START_KEY))
+        .and_then(|s| s.as_array())
+    {
+        Some(arr) => arr,
+        None => return false,
+    };
+
+    session_start.iter().any(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|arr| arr.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .any(|hook| {
+                hook.get("command")
+                    .and_then(|c| c.as_str())
+                    .is_some_and(|cmd| cmd == BOB_HOOK_COMMAND)
+            })
+    })
+}
+
+/// Insert the RTK entry under `hooks.SessionStart`.
+///
+/// `matcher` is deliberately omitted: Bob only applies it to `PreToolUse` and
+/// `PostToolUse`, so it would be dead weight on a `SessionStart` entry.
+fn insert_bob_hook_entry(root: &mut serde_json::Value) -> Result<()> {
+    let root_obj = match root.as_object_mut() {
+        Some(obj) => obj,
+        None => {
+            *root = serde_json::json!({});
+            root.as_object_mut().expect("just-created json object")
+        }
+    };
+
+    let hooks = root_obj
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()
+        .context("hooks value is not an object")?;
+
+    let session_start = hooks
+        .entry(BOB_SESSION_START_KEY)
+        .or_insert_with(|| serde_json::json!([]))
+        .as_array_mut()
+        .context("SessionStart value is not an array")?;
+
+    // Join the first existing group rather than appending a parallel one, so a
+    // user's own SessionStart hooks keep running alongside RTK's.
+    if let Some(hook_array) = session_start
+        .iter_mut()
+        .find_map(|entry| entry.get_mut("hooks").and_then(|h| h.as_array_mut()))
+    {
+        hook_array.push(serde_json::json!({
+            "type": "command",
+            "command": BOB_HOOK_COMMAND,
+            "timeout": 5
+        }));
+        return Ok(());
+    }
+
+    session_start.push(serde_json::json!({
+        "hooks": [
+            { "type": "command", "command": BOB_HOOK_COMMAND, "timeout": 5 }
+        ]
+    }));
+    Ok(())
+}
+
+/// Uninstall Bob Shell integration: strip the RTK entry from settings.json.
+pub fn uninstall_bob(global: bool, ctx: InitContext) -> Result<()> {
+    let InitContext { dry_run, .. } = ctx;
+    let bob_dir = if global {
+        resolve_bob_dir()?
+    } else {
+        std::env::current_dir()
+            .context("Failed to read current directory")?
+            .join(BOB_DIR)
+    };
+    let removed = uninstall_bob_at(&bob_dir, global, ctx)?;
+
+    if removed.is_empty() {
+        println!("RTK Bob Shell support was not installed (nothing to remove)");
+    } else {
+        let header = if dry_run {
+            "[dry-run] would uninstall RTK for IBM Bob Shell:"
+        } else {
+            "RTK uninstalled for IBM Bob Shell:"
+        };
+        println!("{}", header);
+        for item in removed {
+            println!("  - {}", item);
+        }
+    }
+
+    if dry_run {
+        print_dry_run_footer();
+    }
+    Ok(())
+}
+
+fn uninstall_bob_at(bob_dir: &Path, global: bool, ctx: InitContext) -> Result<Vec<String>> {
+    let InitContext { verbose, dry_run } = ctx;
+    let path = bob_settings_path(bob_dir, global);
+
+    let mut root = match read_agent_json(&path)? {
+        Some(v) => v,
+        None => return Ok(Vec::new()),
+    };
+
+    if !remove_bob_hook_from_json(&mut root) {
+        return Ok(Vec::new());
+    }
+
+    if dry_run {
+        println!(
+            "[dry-run] would remove RTK entry from Bob settings file: {}",
+            path.display()
+        );
+        return Ok(vec![format!("Bob settings file: {}", path.display())]);
+    }
+
+    let backup_path = path.with_extension("json.bak");
+    fs::copy(&path, &backup_path).ok();
+
+    // Drop a settings.json that held nothing but the RTK hook, rather than
+    // leaving an empty `{}` behind.
+    if root.as_object().is_some_and(|o| o.is_empty()) {
+        fs::remove_file(&path).with_context(|| format!("Failed to remove {}", path.display()))?;
+    } else {
+        let serialized =
+            serde_json::to_string_pretty(&root).context("Failed to serialize Bob settings file")?;
+        atomic_write(&path, &serialized)?;
+    }
+
+    if verbose > 0 {
+        eprintln!("Removed RTK hook from {}", path.display());
+    }
+    Ok(vec![format!("Bob settings file: {}", path.display())])
+}
+
+/// Strip RTK's SessionStart entry, pruning containers it leaves empty.
+/// Returns true if anything was removed.
+fn remove_bob_hook_from_json(root: &mut serde_json::Value) -> bool {
+    let hooks_obj = match root.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        Some(o) => o,
+        None => return false,
+    };
+
+    let session_start = match hooks_obj
+        .get_mut(BOB_SESSION_START_KEY)
+        .and_then(|s| s.as_array_mut())
+    {
+        Some(arr) => arr,
+        None => return false,
+    };
+
+    let mut modified = false;
+
+    for entry in session_start.iter_mut() {
+        if let Some(hook_arr) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+            let original = hook_arr.len();
+            hook_arr.retain(|hook| {
+                hook.get("command")
+                    .and_then(|c| c.as_str())
+                    .is_none_or(|cmd| cmd != BOB_HOOK_COMMAND)
+            });
+            if hook_arr.len() < original {
+                modified = true;
+            }
+        }
+    }
+
+    if !modified {
+        return false;
+    }
+
+    // Drop groups that lost all their hooks, then the now-empty containers.
+    session_start.retain(|entry| {
+        entry
+            .get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(true)
+    });
+
+    if session_start.is_empty() {
+        hooks_obj.remove(BOB_SESSION_START_KEY);
+    }
+    if hooks_obj.is_empty() {
+        if let Some(obj) = root.as_object_mut() {
+            obj.remove("hooks");
+        }
+    }
+
+    true
 }
 
 fn codex_rtk_md_ref(codex_dir: &Path) -> String {
@@ -8383,5 +8715,201 @@ mod tests {
         uninstall_vibe_at(&vibe_dir, InitContext::default()).unwrap();
 
         assert!(!vibe_dir.join(VIBE_HOOKS_FILE).exists());
+    }
+
+    // ─── IBM Bob Shell ───────────────────────────────────────────────
+
+    /// The RTK hook entries registered under `hooks.SessionStart`.
+    fn bob_rtk_hooks(root: &serde_json::Value) -> Vec<&serde_json::Value> {
+        root["hooks"][BOB_SESSION_START_KEY]
+            .as_array()
+            .map(|groups| {
+                groups
+                    .iter()
+                    .filter_map(|g| g.get("hooks").and_then(|h| h.as_array()))
+                    .flatten()
+                    .filter(|h| h["command"] == BOB_HOOK_COMMAND)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn read_bob_json(path: &Path) -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn test_bob_settings_path_differs_by_scope() {
+        let dir = Path::new("/tmp/.bob");
+        assert_eq!(
+            bob_settings_path(dir, true),
+            Path::new("/tmp/.bob/settings/settings.json"),
+            "global settings nest under a settings/ subdirectory"
+        );
+        assert_eq!(
+            bob_settings_path(dir, false),
+            Path::new("/tmp/.bob/settings.json"),
+            "workspace settings sit directly in .bob/"
+        );
+    }
+
+    #[test]
+    fn test_bob_install_then_uninstall_round_trip() {
+        let temp = TempDir::new().unwrap();
+        let bob_dir = temp.path().join(".bob");
+        let ctx = InitContext::default();
+
+        run_bob_mode_at(&bob_dir, true, ctx).unwrap();
+        let settings = bob_settings_path(&bob_dir, true);
+        assert!(settings.exists(), "global settings.json should be created");
+
+        // Second run is a no-op (idempotent).
+        run_bob_mode_at(&bob_dir, true, ctx).unwrap();
+        assert_eq!(
+            bob_rtk_hooks(&read_bob_json(&settings)).len(),
+            1,
+            "install must be idempotent"
+        );
+
+        let removed = uninstall_bob_at(&bob_dir, true, ctx).unwrap();
+        assert!(!removed.is_empty());
+        assert!(
+            !settings.exists(),
+            "a settings.json holding only the RTK hook is removed, not left as {{}}"
+        );
+    }
+
+    #[test]
+    fn test_bob_install_project_scope_uses_flat_path() {
+        let temp = TempDir::new().unwrap();
+        let bob_dir = temp.path().join(".bob");
+
+        run_bob_mode_at(&bob_dir, false, InitContext::default()).unwrap();
+
+        assert!(bob_dir.join(BOB_SETTINGS_FILE).exists());
+        assert!(!bob_dir.join(BOB_GLOBAL_SETTINGS_SUBDIR).exists());
+    }
+
+    #[test]
+    fn test_bob_hook_entry_shape() {
+        let mut root = serde_json::json!({});
+        insert_bob_hook_entry(&mut root).unwrap();
+
+        let hook = &root["hooks"][BOB_SESSION_START_KEY][0]["hooks"][0];
+        assert_eq!(hook["type"], "command");
+        assert_eq!(hook["command"], BOB_HOOK_COMMAND);
+        assert_eq!(hook["timeout"], 5);
+        assert!(
+            root["hooks"][BOB_SESSION_START_KEY][0]
+                .get("matcher")
+                .is_none(),
+            "matcher only applies to PreToolUse/PostToolUse in Bob"
+        );
+    }
+
+    #[test]
+    fn test_bob_install_dry_run_writes_nothing() {
+        let temp = TempDir::new().unwrap();
+        let bob_dir = temp.path().join(".bob");
+
+        run_bob_mode_at(
+            &bob_dir,
+            true,
+            InitContext {
+                verbose: 0,
+                dry_run: true,
+            },
+        )
+        .unwrap();
+
+        assert!(!bob_settings_path(&bob_dir, true).exists());
+    }
+
+    #[test]
+    fn test_bob_install_joins_existing_session_start_group() {
+        let temp = TempDir::new().unwrap();
+        let bob_dir = temp.path().join(".bob");
+        let settings = bob_settings_path(&bob_dir, true);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"sh ~/.bob/hooks/log.sh"}]}]}}"#,
+        )
+        .unwrap();
+
+        run_bob_mode_at(&bob_dir, true, InitContext::default()).unwrap();
+
+        let v = read_bob_json(&settings);
+        let groups = v["hooks"][BOB_SESSION_START_KEY].as_array().unwrap();
+        assert_eq!(groups.len(), 1, "must not append a parallel group");
+        assert_eq!(
+            groups[0]["hooks"].as_array().unwrap().len(),
+            2,
+            "the user's own hook must survive alongside RTK's"
+        );
+    }
+
+    #[test]
+    fn test_bob_uninstall_preserves_other_settings_and_hooks() {
+        let temp = TempDir::new().unwrap();
+        let bob_dir = temp.path().join(".bob");
+        let settings = bob_settings_path(&bob_dir, true);
+        fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        fs::write(
+            &settings,
+            r#"{"model":"granite","hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"sh log.sh"}]}],"Stop":[{"hooks":[{"type":"command","command":"sh done.sh"}]}]}}"#,
+        )
+        .unwrap();
+
+        run_bob_mode_at(&bob_dir, true, InitContext::default()).unwrap();
+        uninstall_bob_at(&bob_dir, true, InitContext::default()).unwrap();
+
+        let v = read_bob_json(&settings);
+        assert_eq!(v["model"], "granite", "unrelated settings must survive");
+        assert!(bob_rtk_hooks(&v).is_empty(), "RTK entry must be gone");
+        assert_eq!(
+            v["hooks"]["SessionStart"][0]["hooks"][0]["command"], "sh log.sh",
+            "the user's SessionStart hook must survive"
+        );
+        assert!(
+            v["hooks"]["Stop"].is_array(),
+            "unrelated events must survive"
+        );
+    }
+
+    #[test]
+    fn test_bob_uninstall_prunes_empty_containers() {
+        let mut root = serde_json::json!({});
+        insert_bob_hook_entry(&mut root).unwrap();
+
+        assert!(remove_bob_hook_from_json(&mut root));
+        assert!(
+            root.as_object().unwrap().is_empty(),
+            "SessionStart, then hooks, are dropped once empty"
+        );
+    }
+
+    #[test]
+    fn test_bob_uninstall_without_install_is_noop() {
+        let temp = TempDir::new().unwrap();
+        let bob_dir = temp.path().join(".bob");
+
+        let removed = uninstall_bob_at(&bob_dir, true, InitContext::default()).unwrap();
+
+        assert!(removed.is_empty());
+    }
+
+    #[test]
+    fn test_bob_remove_hook_from_json_reports_no_change() {
+        let mut root: serde_json::Value = serde_json::from_str(
+            r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"sh other.sh"}]}]}}"#,
+        )
+        .unwrap();
+
+        assert!(
+            !remove_bob_hook_from_json(&mut root),
+            "a foreign hook must not count as a removal"
+        );
+        assert!(root["hooks"]["SessionStart"].is_array());
     }
 }
